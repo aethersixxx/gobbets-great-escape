@@ -1,124 +1,267 @@
-// The game's rules and state, with no drawing and no browser in it: the player's turkey, the
-// pool of falling knives and corn cobs, spawning, collisions, score, lives and level. step() advances
-// one fixed step and returns what happened as bit flags, so the caller can react without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { KNIFE, CORN, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE } from './config.js';
+// The complete game rules and state machine. It owns the turkey, farmer, hazard
+// and pickup pools, advances them in fixed steps, resolves collisions, and emits
+// bit flags for the boot loop (sound, UI and screen changes).
+import { FEATHER_THRESHOLD, FIELD, MAX_LIVES, NET, PLAYER, START_LIVES, STEP, STAGES } from './config.js';
+import { createTurkey, TURKEY_DOUBLE_FLAP, TURKEY_JUMP } from './turkey.js';
+import { createFarmer, FARMER_NET_THROW } from './farmer.js';
+import { createHazards, HAZARD_CLEAVER, HAZARD_KNIFE, HAZARD_OVEN } from './hazards.js';
+import { createPickups, PICKUP_CORN, PICKUP_FEATHER, PICKUP_WISHBONE } from './pickups.js';
+import { createPanic, tickPanic } from './panic.js';
+import { farmerActive, getStage, stageBase, stageProgress } from './stages.js';
 
-export const KIND_KNIFE = 0;
-export const KIND_CORN = 1;
+export const STATUS_RUNNING = 0;
+export const STATUS_CAUGHT = 1;
+export const STATUS_ESCAPED = 2;
 
-export const EVENT_HIT = 1;
-export const EVENT_CORN = 2;
-export const EVENT_OVER = 4;
+export const EVENT_JUMP = 1;
+export const EVENT_DOUBLE_FLAP = 2;
+export const EVENT_CORN = 4;
+export const EVENT_FEATHER = 8;
+export const EVENT_WISHBONE = 16;
+export const EVENT_EXTRA_LIFE = 32;
+export const EVENT_HIT = 64;
+export const EVENT_STUMBLE = 128;
+export const EVENT_CAUGHT = 256;
+export const EVENT_ESCAPED = 512;
+export const EVENT_STAGE = 1024;
+export const EVENT_NET_THROW = 2048;
+export const EVENT_KNIFE_WHOOSH = 4096;
+
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
 function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+  const aw = a.width ?? a.w;
+  const ah = a.height ?? a.h;
+  const bw = b.width ?? b.w;
+  const bh = b.height ?? b.h;
+  return a.x < b.x + bw && a.x + aw > b.x && a.y < b.y + bh && a.y + ah > b.y;
 }
 
-export function createWorld(random) {
-  const player = { x: 0, y: FIELD.groundY - PLAYER.height, width: PLAYER.width, height: PLAYER.height, invulnerable: 0 };
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({ active: false, kind: KIND_KNIFE, x: 0, y: 0, width: 0, height: 0, speed: 0 });
+export function createWorld(random, seed = 1) {
+  const turkeySystem = createTurkey();
+  const farmerSystem = createFarmer();
+  const hazards = createHazards();
+  const pickups = createPickups();
+  const panic = createPanic();
+  const state = {
+    status: STATUS_RUNNING,
+    player: turkeySystem.turkey,
+    farmer: farmerSystem,
+    hazards,
+    pickups,
+    panic,
+    score: 0,
+    distance: 0,
+    seed,
+    lives: START_LIVES,
+    feathers: 0,
+    stageIndex: 0,
+    stage: STAGES[0],
+    stageBase: 0,
+    stageTime: 0,
+    farmerActive: false,
+    milestoneText: '',
+    milestoneTime: 0,
+    time: 0,
+  };
+  const timers = { corn: 0, feather: 0, wishbone: 0, hazard: 0 };
+
+  function resetTimers(stage) {
+    timers.corn = stage.pickups.cornFirst + random() * 0.25;
+    timers.feather = stage.pickups.featherFirst + random() * 0.4;
+    timers.wishbone = stage.pickups.wishboneFirst + random() * 0.5;
+    timers.hazard = stage.hazards.first + random() * 0.35;
   }
-  const state = { player, items, score: 0, lives: LIVES, level: 1, elapsed: 0, knifeTimer: 0, cornTimer: 0 };
+
+  function prepareStage(index, progress) {
+    state.stageIndex = index;
+    state.stage = getStage(index);
+    state.stageBase = stageBase(index);
+    state.distance = state.stageBase + state.stage.length * clamp(progress, 0, 0.999);
+    state.stageTime = 0;
+    state.farmerActive = false;
+    state.milestoneText = '';
+    state.milestoneTime = 0;
+    resetTimers(state.stage);
+    hazards.clear();
+    pickups.clear();
+    farmerSystem.reset();
+  }
 
   function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    for (const item of items) item.active = false;
+    state.status = STATUS_RUNNING;
     state.score = 0;
-    state.lives = LIVES;
-    state.level = 1;
-    state.elapsed = 0;
-    state.knifeTimer = KNIFE.interval;
-    state.cornTimer = CORN.interval;
+    state.lives = START_LIVES;
+    state.feathers = 0;
+    state.time = 0;
+    turkeySystem.reset();
+    Object.assign(panic, { meter: 0, vignette: 0, ruffle: 0, flash: 0, cooldown: 0, wasFull: false });
+    prepareStage(0, 0);
   }
 
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-    return null;
+  function setShotStage(index, progress) {
+    reset();
+    prepareStage(index, progress);
   }
 
-  function spawnKnife() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_KNIFE;
-    item.width = KNIFE.minWidth + random() * (KNIFE.maxWidth - KNIFE.minWidth);
-    item.height = KNIFE.height;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = KNIFE.speed + KNIFE.speedPerLevel * (state.level - 1) + random() * KNIFE.speedJitter;
+  function failNow() {
+    state.lives = 0;
+    state.status = STATUS_CAUGHT;
   }
 
-  function spawnCorn() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_CORN;
-    item.width = CORN.size;
-    item.height = CORN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = CORN.speed + CORN.speedPerLevel * (state.level - 1);
+  function currentStage() {
+    return state.stage;
   }
 
-  function knifeInterval() {
-    return Math.max(KNIFE.minInterval, KNIFE.interval * KNIFE.intervalScale ** (state.level - 1));
+  function spawnTimedPickups(dt) {
+    timers.corn -= dt;
+    if (timers.corn <= 0) {
+      pickups.spawn(PICKUP_CORN, FIELD.width + 25 + random() * 230, random);
+      timers.corn = currentStage().pickups.cornMin + random() * (currentStage().pickups.cornMax - currentStage().pickups.cornMin);
+    }
+    timers.feather -= dt;
+    if (timers.feather <= 0) {
+      pickups.spawn(PICKUP_FEATHER, FIELD.width + 25 + random() * 230, random);
+      timers.feather = currentStage().pickups.featherMin + random() * (currentStage().pickups.featherMax - currentStage().pickups.featherMin);
+    }
+    timers.wishbone -= dt;
+    if (timers.wishbone <= 0) {
+      pickups.spawn(PICKUP_WISHBONE, FIELD.width + 25 + random() * 230, random);
+      timers.wishbone = currentStage().pickups.wishboneMin + random() * (currentStage().pickups.wishboneMax - currentStage().pickups.wishboneMin);
+    }
   }
 
-  /**
-   * One fixed step. `direction` is -1, 0 or 1 (left, still, right). With `harmless` set (the title
-   * screen's backdrop) things fall but nothing touches the player and nothing scores.
-   */
-  function step(dt, direction, harmless) {
+  function spawnHazardIfDue(dt) {
+    if (stageProgress(state) < currentStage().hazardStart) return 0;
+    timers.hazard -= dt;
+    if (timers.hazard > 0) return 0;
+    const kinds = currentStage().hazardKinds;
+    const kind = kinds[Math.floor(random() * kinds.length)];
+    hazards.spawn(kind, FIELD.width + 30 + random() * 190, random);
+    timers.hazard = currentStage().hazards.min + random() * (currentStage().hazards.max - currentStage().hazards.min);
+    return kind === HAZARD_KNIFE || kind === HAZARD_CLEAVER ? EVENT_KNIFE_WHOOSH : 0;
+  }
+
+  function handleHit() {
+    if (state.player.invulnerable > 0 || state.player.wishbone > 0) return 0;
+    state.lives -= 1;
+    state.player.invulnerable = PLAYER.invulnerableSeconds;
+    if (state.lives <= 0) {
+      state.lives = 0;
+      state.status = STATUS_CAUGHT;
+      return EVENT_HIT | EVENT_CAUGHT;
+    }
+    return EVENT_HIT;
+  }
+
+  function resolveCollisions() {
     let events = 0;
-    state.elapsed += dt;
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
-
-    player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-
-    state.knifeTimer -= dt;
-    if (state.knifeTimer <= 0) {
-      spawnKnife();
-      state.knifeTimer += knifeInterval();
-    }
-    state.cornTimer -= dt;
-    if (state.cornTimer <= 0) {
-      spawnCorn();
-      state.cornTimer += CORN.interval + random() * CORN.intervalJitter;
-    }
-
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      item.y += item.speed * dt;
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (item.kind === KIND_KNIFE && !harmless) state.score += KNIFE.dodgePoints;
-        continue;
-      }
-      if (harmless || !overlaps(item, player)) continue;
-      if (item.kind === KIND_CORN) {
-        item.active = false;
-        state.score += CORN.points;
+    const player = state.player;
+    for (const p of pickups.pool) {
+      if (!p.active) continue;
+      if (!overlaps(p, player)) continue;
+      p.active = false;
+      if (p.kind === PICKUP_CORN) {
+        state.score += 10;
         events |= EVENT_CORN;
-      } else if (player.invulnerable === 0) {
-        item.active = false;
-        state.lives -= 1;
-        player.invulnerable = PLAYER.invulnerable;
-        events |= EVENT_HIT;
-        if (state.lives === 0) {
-          events |= EVENT_OVER;
-          break;
+      } else if (p.kind === PICKUP_FEATHER) {
+        state.score += 25;
+        state.feathers += 1;
+        if (state.feathers >= FEATHER_THRESHOLD && state.lives < MAX_LIVES) {
+          state.feathers = 0;
+          state.lives += 1;
+          events |= EVENT_FEATHER | EVENT_EXTRA_LIFE;
+        } else {
+          events |= EVENT_FEATHER;
         }
+      } else {
+        state.score += 50;
+        state.player.wishbone = PLAYER.wishboneSeconds;
+        events |= EVENT_WISHBONE;
+      }
+    }
+
+    for (const h of hazards.pool) {
+      if (!h.active || !overlaps(h, player)) continue;
+      if (h.kind === HAZARD_OVEN && !h.burst) continue;
+      if (h.duckSafe && player.ducking) continue;
+      h.active = false;
+      events |= handleHit();
+      if (state.status === STATUS_CAUGHT) return events;
+    }
+
+    const net = state.farmer.farmer.net;
+    if (net.active && !player.ducking) {
+      const rect = { x: net.x - NET.width / 2, y: net.y - NET.height / 2, width: NET.width, height: NET.height };
+      if (overlaps(rect, player)) {
+        net.active = false;
+        events |= handleHit();
       }
     }
     return events;
   }
 
+  function advanceStage() {
+    const next = state.stageIndex + 1;
+    if (next >= STAGES.length) {
+      state.status = STATUS_ESCAPED;
+      state.farmerActive = false;
+      return EVENT_ESCAPED;
+    }
+    prepareStage(next, 0);
+    state.stageIndex = next;
+    state.stage = getStage(next);
+    state.milestoneText = state.stage.name;
+    state.milestoneTime = 2.6;
+    return EVENT_STAGE;
+  }
+
+  /** One fixed 1/60 s simulation step. `input` has axis, jump and duck. */
+  function step(input = { axis: 0, jump: false, duck: false }) {
+    if (state.status !== STATUS_RUNNING) return 0;
+    let events = 0;
+    const axis = clamp(Number(input.axis) || 0, -1, 1);
+    const stage = currentStage();
+    const scroll = Math.max(stage.speed * 0.35, stage.speed + axis * PLAYER.forwardBoost);
+    state.time += STEP;
+    state.stageTime += STEP;
+    state.distance += scroll * STEP;
+    state.milestoneTime = Math.max(0, state.milestoneTime - STEP);
+
+    state.farmerActive = farmerActive(state);
+    const farmerEvent = state.farmer.step(STEP, state.player, state.farmerActive, scroll);
+    if (farmerEvent & FARMER_NET_THROW) events |= EVENT_NET_THROW;
+
+    hazards.update(STEP, scroll);
+    pickups.update(STEP, scroll);
+
+    if (tickPanic(panic, state, STEP)) {
+      state.player.stumble = PLAYER.stumbleSeconds;
+      state.player.ruffle = 1;
+      events |= EVENT_STUMBLE;
+    }
+
+    const turkeyEvents = turkeySystem.step(STEP, input);
+    if (turkeyEvents & TURKEY_JUMP) events |= EVENT_JUMP;
+    if (turkeyEvents & TURKEY_DOUBLE_FLAP) events |= EVENT_DOUBLE_FLAP;
+
+    spawnTimedPickups(STEP);
+    events |= spawnHazardIfDue(STEP);
+    events |= resolveCollisions();
+
+    if (state.status === STATUS_RUNNING && stageProgress(state) >= 1) events |= advanceStage();
+    return events;
+  }
+
   reset();
-  return { state, reset, step };
+  return {
+    state,
+    reset,
+    step,
+    setShotStage,
+    failNow,
+    currentStage,
+    stageProgress: () => stageProgress(state),
+    farmerActive: () => farmerActive(state),
+  };
 }

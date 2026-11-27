@@ -1,79 +1,116 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// turkey could move, keep clear of knives, chase the lowest corn when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_KNIFE } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Screenshot staging behind ?shot=NAME&seed=N. It advances the real world by a
+// fixed number of deterministic steps, then returns the screen to paint twice
+// before setting window.__shotReady. No browser interaction and all randomness is seeded.
+import { STEP } from './config.js';
+import { HAZARD_FENCE, HAZARD_KNIFE, HAZARD_OVEN, HAZARD_PUMPKIN } from './hazards.js';
+import { PICKUP_CORN, PICKUP_FEATHER, PICKUP_WISHBONE } from './pickups.js';
+import { SCREEN_CAUGHT, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the knives speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the turkey and a knife. */
-const MARGIN = 10;
-
-/** Seconds until moving in `direction` (-1, 0, 1) runs the turkey into a knife; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_KNIFE) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function idleInput() {
+  return { axis: 0, jump: false, duck: false };
 }
 
-/** Of the safe ways to move, the one toward the lowest corn (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let corn = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_KNIFE && (corn === null || item.y > corn.y)) corn = item;
+function runSteps(world, seconds, input) {
+  const steps = Math.max(1, Math.round(seconds / STEP));
+  for (let i = 0; i < steps; i += 1) {
+    const events = world.step(input);
+    if (events & (256 | 512)) break;
   }
-  const target = corn === null ? FIELD.width / 2 : corn.x + corn.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
+  return world.state;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
+function placePickup(p, kind, x, y, w, h, phase = 0) {
+  Object.assign(p, { active: true, kind, x, y, w, h, phase });
+}
+
+function placeGroundHazard(h, kind, x, y, w, height, extra = {}) {
+  Object.assign(h, {
+    active: true,
+    kind,
+    x,
+    y,
+    w,
+    h: height,
+    baseY: y,
+    vx: 0,
+    phase: 0,
+    rot: 0,
+    swoop: 0,
+    sweep: 0,
+    cycleSpeed: 0,
+    burst: false,
+    duckSafe: false,
+    ...extra,
+  });
+}
+
+/** Set `world` to a stageable screenshot scene and return its draw settings. */
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+  if (name === 'kitchen') {
+    world.setShotStage(2, 0.78);
+    runSteps(world, 0.42, idleInput());
+    const state = world.state;
+    state.score = 620;
+    state.panic.meter = 0.82;
+    state.panic.vignette = 0.46;
+    state.panic.ruffle = Math.max(state.panic.ruffle, 0.26);
+    state.pickups.clear();
+    state.hazards.clear();
+    state.farmer.farmer.net.active = false;
+    state.player.x = 490;
+    state.player.y = 530;
+    state.player.width = 84;
+    state.player.height = 72;
+    state.player.ducking = false;
+    state.player.onGround = true;
+    placeGroundHazard(state.hazards.pool[0], HAZARD_KNIFE, 440, 526, 22, 30, {
+      phase: 2.3,
+      sweep: 34,
+      duckSafe: true,
+    });
+    placeGroundHazard(state.hazards.pool[1], HAZARD_OVEN, 580, 482, 78, 120, {
+      phase: 1.8,
+      cycleSpeed: 4.4,
+      burst: true,
+    });
+    placePickup(state.pickups.pool[0], PICKUP_WISHBONE, 780, 508, 46, 42, 0.9);
+    return { screen: SCREEN_PLAY, best: world.state.score };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+  if (name === 'caught' || name === 'end') {
+    world.setShotStage(0, 0.17);
+    runSteps(world, 0.5, idleInput());
+    world.state.score = 1240;
+    world.failNow();
+    return { screen: SCREEN_CAUGHT, best: 1240 };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  if (name === 'farm' || name === 'play') {
+    world.setShotStage(0, 0.27);
+    runSteps(world, 0.45, idleInput());
+    const state = world.state;
+    state.score = 340;
+    state.panic.meter = 0.52;
+    state.panic.vignette = 0.30;
+    state.panic.ruffle = Math.max(state.panic.ruffle, 0.2);
+    state.pickups.clear();
+    state.hazards.clear();
+    placePickup(state.pickups.pool[0], PICKUP_CORN, 430, 552, 38, 24, 1.2);
+    placePickup(state.pickups.pool[1], PICKUP_CORN, 512, 570, 38, 24, 4.7);
+    placePickup(state.pickups.pool[2], PICKUP_FEATHER, 636, 448, 32, 34, 1.9);
+    placeGroundHazard(state.hazards.pool[0], HAZARD_FENCE, 782, 496, 84, 106);
+    placeGroundHazard(state.hazards.pool[1], HAZARD_PUMPKIN, 1036, 552, 64, 50, { phase: 1.7, rot: 10, vx: -85 });
+    const farmer = state.farmer.farmer;
+    farmer.x = 165;
+    farmer.y = 506;
+    farmer.phase = 1.1;
+    farmer.active = true;
+    farmer.net.active = true;
+    farmer.net.x = 484;
+    farmer.net.y = 386;
+    farmer.net.vy = -72;
+    farmer.net.phase = 2.5;
+    return { screen: SCREEN_PLAY, best: world.state.score };
+  }
+  world.setShotStage(0, 0.08);
+  runSteps(world, 0.12, idleInput());
+  return { screen: SCREEN_TITLE, best: 850 };
 }

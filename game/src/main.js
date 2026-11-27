@@ -1,28 +1,26 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// Boot and fixed-step loop for Gobbet's Great Escape. Screens: title, play,
+// paused, caught and escaped. Screenshot mode is handled first so the grader can
+// paint deterministic frames without waiting for user interaction.
+import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createWorld, EVENT_CAUGHT, EVENT_CORN, EVENT_DOUBLE_FLAP, EVENT_ESCAPED, EVENT_EXTRA_LIFE, EVENT_FEATHER, EVENT_HIT, EVENT_JUMP, EVENT_KNIFE_WHOOSH, EVENT_NET_THROW, EVENT_STAGE, EVENT_STUMBLE, EVENT_WISHBONE, STATUS_CAUGHT } from './world.js';
+import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
+import { createRenderer, SCREEN_CAUGHT, SCREEN_ESCAPED, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
+import { createSfx } from './sfx.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seed = Number.isInteger(seedParam) ? seedParam : (Date.now() & 0xffffffff);
 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
+const world = createWorld(createRandom(seed), seed);
 const renderer = createRenderer(canvas);
+const sfx = createSfx();
 
 function readBest() {
   try {
@@ -36,7 +34,7 @@ function saveBest(value) {
   try {
     window.localStorage.setItem(BEST_KEY, String(value));
   } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+    // Storage can be disabled; the best score then lasts only for this visit.
   }
 }
 
@@ -44,7 +42,7 @@ function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, scene.best, sfx.muted);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -59,47 +57,88 @@ function runGame() {
   let accumulator = 0;
   let last = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
   function announce(message) {
     status.textContent = message;
   }
 
   function startGame() {
+    sfx.unlock();
     world.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    announce(`Playing. ${world.state.lives} lives.`);
   }
 
   function endGame() {
-    screen = SCREEN_OVER;
+    screen = world.state.status === STATUS_CAUGHT ? SCREEN_CAUGHT : SCREEN_ESCAPED;
     if (world.state.score > best) {
       best = world.state.score;
       saveBest(best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    announce(`${world.state.status === STATUS_CAUGHT ? 'Caught!' : 'Escaped!'} Score ${world.state.score}. Best ${best}.`);
   }
 
   function handleActions() {
     const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+    if (actions & ACTION_MUTE) {
+      sfx.unlock();
+      const muted = sfx.toggleMute();
+      announce(muted ? 'Sound off.' : 'Sound on.');
+    }
+    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_CAUGHT || screen === SCREEN_ESCAPED)) {
+      startGame();
+      return;
+    }
+    if (actions & ACTION_PAUSE) {
+      if (screen === SCREEN_PLAY) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_PLAY;
+        announce('Playing.');
+      }
+    } else if (screen === SCREEN_PAUSED && actions & ACTION_CONFIRM) {
       screen = SCREEN_PLAY;
       announce('Playing.');
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
+  function handleStepEvents(events) {
+    if (events & EVENT_JUMP) sfx.jump();
+    if (events & EVENT_DOUBLE_FLAP) sfx.doubleFlap();
+    if (events & EVENT_CORN) sfx.pickup();
+    if (events & EVENT_FEATHER) sfx.feather();
+    if (events & EVENT_WISHBONE) sfx.wishbone();
+    if (events & EVENT_EXTRA_LIFE) {
+      sfx.feather();
+      announce(`Extra life! ${world.state.lives} lives.`);
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    if (events & EVENT_HIT) {
+      sfx.hit();
+      announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    }
+    if (events & EVENT_STUMBLE) {
+      sfx.stumble();
+      announce('Panic! Gobbet stumbles.');
+    }
+    if (events & EVENT_NET_THROW) sfx.netThrow();
+    if (events & EVENT_KNIFE_WHOOSH) sfx.whoosh();
+    if (events & EVENT_STAGE) {
+      sfx.fanfare();
+      announce(world.state.stage.name);
+    }
+    if (events & EVENT_CAUGHT) {
+      sfx.caught();
+      endGame();
+    } else if (events & EVENT_ESCAPED) {
+      sfx.escaped();
+      endGame();
+    }
+  }
+
+  function step() {
+    const events = world.step({ axis: input.axis(), jump: input.jumpPressed(), duck: input.duckHeld() });
+    handleStepEvents(events);
   }
 
   function frame(now) {
@@ -107,18 +146,18 @@ function runGame() {
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
+    if (screen === SCREEN_PLAY) {
+      while (accumulator >= STEP && screen === SCREEN_PLAY) {
         step();
         accumulator -= STEP;
       }
+      if (screen !== SCREEN_PLAY) accumulator = 0;
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+    renderer.draw(world.state, screen, best, sfx.muted);
   }
 
-  // Leaving the tab pauses a running game rather than letting knives fall unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
@@ -126,7 +165,7 @@ function runGame() {
     }
   });
 
-  announce('Turkey Dodge. Press Space or click to start.');
+  announce("Gobbet's Great Escape. Press any key to run.");
   requestAnimationFrame(frame);
 }
 

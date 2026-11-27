@@ -1,39 +1,22 @@
-// Drawing only: the world's state and the current screen in, pixels out. The 1280x720 playfield
-// is scaled to fit the window and centred, the margin filled with the backdrop colour. Flat
-// shapes (a turkey, carving knives, corn cobs), canvas text for the HUD and the panels. Text that holds a number is
-// rebuilt only when the number changes, so a frame allocates nothing.
-import { FIELD, FONT, LIVES, PALETTE } from './config.js';
-import { KIND_CORN } from './world.js';
+// Pixel output only: scales the logical playfield to the window, draws the
+// background, world objects, HUD, panic vignette and each screen overlay.
+import { FIELD, FONT, PALETTE } from './config.js';
+import { drawBackground } from './background.js';
+import { drawEnd } from './endscreens.js';
+import { drawHud } from './hud.js';
+import { drawTitle } from './title.js';
+import { drawFarmer, drawHazard, drawNet, drawPickup, drawTurkey } from './sprites.js';
+import { createRandom } from './random.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
 export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-
-/** The panel's width; its height grows with its lines: room for the title, the lines and the prompt. */
-const PANEL = { width: 600, top: 134, line: 34, bottom: 70 };
-const LIFE_SIZE = 20;
-const LIFE_GAP = 8;
-
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
-}
+export const SCREEN_CAUGHT = 'caught';
+export const SCREEN_ESCAPED = 'escaped';
 
 export function createRenderer(canvas) {
   const context = canvas.getContext('2d');
   const view = { scale: 1, x: 0, y: 0 };
-  const scoreLabel = cachedLabel('Score ');
-  const levelLabel = cachedLabel('Level ');
-  const finalLabel = cachedLabel('Score ');
-  const bestLabel = cachedLabel('Best ');
 
   function resize() {
     const ratio = window.devicePixelRatio || 1;
@@ -46,123 +29,174 @@ export function createRenderer(canvas) {
     view.y = (height - FIELD.height * view.scale) / 2;
   }
 
-  const fonts = new Map();
-  function text(value, x, y, size, color, align) {
-    if (!fonts.has(size)) fonts.set(size, `${size}px ${FONT}`);
-    context.font = fonts.get(size);
+  function text(value, x, y, size, color, align = 'center') {
+    context.font = `900 ${size}px ${FONT}`;
     context.fillStyle = color;
     context.textAlign = align;
+    context.textBaseline = 'top';
     context.fillText(value, x, y);
   }
 
-  /** A falling carving knife, point down: a flat blade over a brown handle, as wide as its box. */
-  function drawKnife(item) {
-    const handle = item.height * 0.35;
-    context.fillStyle = PALETTE.handle;
-    context.fillRect(item.x + item.width * 0.4, item.y, item.width * 0.2, handle);
-    context.fillStyle = PALETTE.knife;
-    context.beginPath();
-    context.moveTo(item.x, item.y + handle);
-    context.lineTo(item.x + item.width, item.y + handle);
-    context.lineTo(item.x + item.width / 2, item.y + item.height);
-    context.closePath();
-    context.fill();
-  }
-
-  /** The turkey: a flat brown body under a fan of three tail colours, a small head and a red wattle. */
-  function drawTurkey(player) {
-    const cx = player.x + player.width / 2;
-    const base = player.y + player.height;
-    for (let index = 0; index < 3; index += 1) {
-      context.fillStyle = PALETTE.tail[index];
-      context.beginPath();
-      context.arc(cx, base - 10, player.width * (0.62 - index * 0.12), Math.PI, 0);
-      context.fill();
-    }
-    context.fillStyle = PALETTE.player;
-    context.beginPath();
-    context.ellipse(cx, base - 12, player.width * 0.32, player.height * 0.75, 0, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = PALETTE.head;
-    context.fillRect(cx - 7, base - 46, 14, 18);
-    context.fillStyle = PALETTE.wattle;
-    context.fillRect(cx + 2, base - 32, 6, 10);
-  }
-
-  function drawField(state) {
-    context.fillStyle = PALETTE.sky;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    context.fillStyle = PALETTE.ground;
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-
-    const items = state.items;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      if (item.kind === KIND_CORN) {
-        context.fillStyle = PALETTE.corn;
-        context.beginPath();
-        context.ellipse(item.x + item.width / 2, item.y + item.height / 2, item.width / 3, item.height / 2, 0, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        drawKnife(item);
-      }
-    }
+  function drawWorld(state, now) {
+    for (const p of state.pickups.pool) if (p.active) drawPickup(context, p, now);
+    for (const h of state.hazards.pool) if (h.active) drawHazard(context, h, now);
 
     const player = state.player;
-    // Blink while invulnerable after a hit: hidden on every other tenth of a second.
-    if (player.invulnerable === 0 || Math.floor(player.invulnerable * 10) % 2 === 1) drawTurkey(player);
+    if (state.farmerActive) drawFarmer(context, state.farmer.farmer, now);
+    if (state.farmer.farmer.net.active) drawNet(context, state.farmer.farmer.net, now);
+
+    const blink = player.invulnerable > 0 && Math.floor(player.invulnerable * 10) % 2 === 1;
+    if (!blink) drawTurkey(context, player, now);
+    drawPlayerEffects(state, now);
   }
 
-  function drawHud(state) {
-    context.textBaseline = 'top';
-    text(scoreLabel(state.score), 24, 20, 28, PALETTE.text, 'left');
-    text(levelLabel(state.level), FIELD.width / 2, 20, 28, PALETTE.text, 'center');
-    const firstLife = FIELD.width - 24 - LIVES * (LIFE_SIZE + LIFE_GAP) + LIFE_GAP;
-    text('Lives', firstLife - 12, 20, 28, PALETTE.text, 'right');
-    for (let life = 0; life < LIVES; life += 1) {
-      context.fillStyle = life < state.lives ? PALETTE.player : PALETTE.ground;
-      context.fillRect(firstLife + life * (LIFE_SIZE + LIFE_GAP), 24, LIFE_SIZE, LIFE_SIZE);
+  function drawPlayerEffects(state, now) {
+    const player = state.player;
+    const cx = player.x + player.width / 2;
+    const cy = player.y + player.height / 2;
+    context.save();
+    context.lineCap = 'round';
+    if (player.wishbone > 0) {
+      for (let i = 0; i < 8; i += 1) {
+        const angle = now * 5 + i * 2.399;
+        const x = cx + Math.cos(angle) * (54 + Math.sin(i * 3) * 8);
+        const y = cy + Math.sin(angle) * 78;
+        const size = 6 + Math.sin(now * 14 + i) * 3;
+        context.fillStyle = i % 2 ? '#ffe9a3' : '#f7c66a';
+        context.beginPath();
+        context.ellipse(x, y, size, size * 0.5, angle, 0, Math.PI * 2);
+        context.fill();
+      }
     }
+    if (player.ruffle > 0) {
+      for (let i = 0; i < 10; i += 1) {
+        const angle = -Math.PI * 0.75 + i * 0.22 + Math.sin(now * 25 + i) * 0.2;
+        const x = cx - 36 + Math.cos(angle) * 40;
+        const y = cy - 18 + Math.sin(angle) * 32;
+        context.fillStyle = i % 2 ? '#f2b450' : '#c4522e';
+        context.beginPath();
+        context.ellipse(x, y, 8, 4, angle, 0, Math.PI * 2);
+        context.fill();
+      }
+    }
+    context.restore();
   }
 
-  function drawPanel(title, lines, prompt) {
-    const height = PANEL.top + lines.length * PANEL.line + PANEL.bottom;
-    const x = (FIELD.width - PANEL.width) / 2;
-    const y = (FIELD.height - height) / 2;
+  function wrap(value, span) {
+    return ((value % span) + span) % span;
+  }
+
+  function drawStageAtmosphere(ctx, state) {
+    const t = state.time || 0;
+    const seed = state.seed ?? 7;
+    if (state.stage.id === 'kitchen') {
+      const random = createRandom((seed + state.stageIndex * 911 + 17) | 0);
+      ctx.save();
+      for (let i = 0; i < 28; i += 1) {
+        const baseX = random() * FIELD.width;
+        const baseY = random() * FIELD.height;
+        const driftX = random() * 58 - 29;
+        const rise = 9 + random() * 32;
+        const amp = 16 + random() * 72;
+        const freq = 0.35 + random() * 1.4;
+        const phase = random() * Math.PI * 2;
+        const size = 0.8 + random() * 3.2;
+        const y = wrap(baseY - t * rise - phase * 6, FIELD.height + 50) - 25;
+        const x = wrap(baseX + Math.sin(t * freq + phase) * amp + t * driftX, FIELD.width + 90) - 45;
+        const alpha = 0.08 + random() * 0.14 + Math.sin(t * 3.4 + phase) * 0.04;
+        ctx.fillStyle = i % 3 === 0 ? `rgba(255, 222, 172, ${alpha})` : `rgba(255, 164, 88, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(x, y, size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      return;
+    }
+
+    const random = createRandom((seed + state.stageIndex * 977 + 41) | 0);
+    ctx.save();
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 30; i += 1) {
+      const baseX = random() * FIELD.width;
+      const baseY = random() * FIELD.height;
+      const speed = 48 + random() * 92;
+      const amp = 22 + random() * 66;
+      const freq = 0.6 + random() * 1.5;
+      const spin = (random() * 2 - 1) * 3.6;
+      const phase = random() * Math.PI * 2;
+      const size = 4 + random() * 8;
+      const y = wrap(baseY + t * speed + phase * 60, FIELD.height + 80) - 40;
+      const x = wrap(baseX + Math.sin(t * freq + phase) * amp, FIELD.width + 120) - 60;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(t * spin + phase);
+      ctx.fillStyle = i % 3 === 0 ? '#d9a23c' : (i % 3 === 1 ? '#c2572e' : '#e0bd4a');
+      ctx.globalAlpha = 0.26 + ((i * 37) % 17) / 90;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, size, size * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7f351f';
+      ctx.fillRect(-1, 0, 2, size * 0.55);
+      ctx.restore();
+    }
+    ctx.restore();
+
+    const vignette = ctx.createRadialGradient(FIELD.width / 2, FIELD.height / 2, 220, FIELD.width / 2, FIELD.height / 2, 760);
+    vignette.addColorStop(0, 'rgba(36, 14, 8, 0)');
+    vignette.addColorStop(0.72, 'rgba(36, 14, 8, 0.04)');
+    vignette.addColorStop(1, 'rgba(36, 14, 8, 0.28)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
+  }
+
+  function drawPanicOverlay(state) {
+    const amount = state.panic.vignette;
+    if (amount <= 0.01) return;
+    const gradient = context.createRadialGradient(FIELD.width / 2, FIELD.height / 2, 240, FIELD.width / 2, FIELD.height / 2, 660);
+    gradient.addColorStop(0, `rgba(120, 20, 18, 0)`);
+    gradient.addColorStop(1, `rgba(120, 20, 18, ${0.38 * amount})`);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, FIELD.width, FIELD.height);
+    context.strokeStyle = `rgba(255, 90, 60, ${0.55 * amount})`;
+    context.lineWidth = 14;
+    context.strokeRect(7, 7, FIELD.width - 14, FIELD.height - 14);
+  }
+
+  function drawPaused() {
+    context.fillStyle = 'rgba(28, 14, 15, 0.6)';
+    context.fillRect(0, 0, FIELD.width, FIELD.height);
     context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, PANEL.width, height);
-    context.textBaseline = 'alphabetic';
-    text(title, FIELD.width / 2, y + 78, 48, PALETTE.text, 'center');
-    for (let index = 0; index < lines.length; index += 1) {
-      text(lines[index], FIELD.width / 2, y + PANEL.top + index * PANEL.line, 22, PALETTE.muted, 'center');
-    }
-    text(prompt, FIELD.width / 2, y + height - 40, 24, PALETTE.corn, 'center');
+    context.fillRect(400, 244, 480, 160);
+    context.strokeStyle = PALETTE.panelEdge;
+    context.lineWidth = 4;
+    context.strokeRect(410, 254, 460, 140);
+    text('PAUSED', FIELD.width / 2, 278, 54, PALETTE.text);
+    text('PRESS P TO RESUME', FIELD.width / 2, 348, 24, PALETTE.feather);
   }
 
-  const TITLE_LINES = ['Dodge the carving knives. Catch the corn.', 'Move with ← → or A D.  Pause with P.', ''];
-  const PAUSED_LINES = ['The knives will wait for you.'];
-  const OVER_LINES = ['', ''];
-
-  /** Paint one frame: the field, then the HUD or a panel for the screen the game is on. */
-  function draw(state, screen, best) {
+  /** Paint one frame: the world, then the screen's own layer. */
+  function draw(state, screen, best, muted) {
+    const now = performance.now() / 1000;
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.fillStyle = PALETTE.backdrop;
     context.fillRect(0, 0, canvas.width, canvas.height);
     context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    drawField(state);
+
+    drawBackground(context, state);
+
     if (screen === SCREEN_TITLE) {
-      TITLE_LINES[2] = bestLabel(best);
-      drawPanel('Turkey Dodge', TITLE_LINES, 'Press Space or click to start');
+      drawTitle(context, state, best, now);
       return;
     }
-    drawHud(state);
-    if (screen === SCREEN_PAUSED) drawPanel('Paused', PAUSED_LINES, 'Press P to resume');
-    else if (screen === SCREEN_OVER) {
-      OVER_LINES[0] = finalLabel(state.score);
-      OVER_LINES[1] = bestLabel(best);
-      drawPanel('Caught for dinner', OVER_LINES, 'Press Space or click to play again');
-    }
+
+    drawWorld(state, now);
+    drawStageAtmosphere(context, state);
+    drawPanicOverlay(state);
+
+    if (screen === SCREEN_PLAY || screen === SCREEN_PAUSED) drawHud(context, state, muted);
+    if (screen === SCREEN_PAUSED) drawPaused();
+    if (screen === SCREEN_CAUGHT) drawEnd(context, state, best, true, now);
+    if (screen === SCREEN_ESCAPED) drawEnd(context, state, best, false, now);
   }
 
   resize();
