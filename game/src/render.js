@@ -190,6 +190,7 @@ export function createRenderer(canvas) {
     }
 
     drawWorld(state, now);
+    if (particleLayer) particleLayer.draw(context);
     drawStageAtmosphere(context, state);
     drawPanicOverlay(state);
 
@@ -199,7 +200,9 @@ export function createRenderer(canvas) {
     if (screen === SCREEN_ESCAPED) drawEnd(context, state, best, false, now);
   }
 
+  let particleLayer = null;
+  function setParticles(p) { particleLayer = p; }
   resize();
   window.addEventListener('resize', resize);
-  return { draw };
+  return { draw, setParticles };
 }

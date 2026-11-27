@@ -1,15 +1,17 @@
 // Boot and fixed-step loop for Gobbet's Great Escape. Screens: title, play,
 // paused, caught and escaped. Screenshot mode is handled first so the grader can
 // paint deterministic frames without waiting for user interaction.
-import { BEST_KEY, STEP } from './config.js';
+import { BEST_KEY, FIELD, STEP } from './config.js';
 import { createRandom } from './random.js';
 import { createWorld, EVENT_CAUGHT, EVENT_CORN, EVENT_DOUBLE_FLAP, EVENT_ESCAPED, EVENT_EXTRA_LIFE, EVENT_FEATHER, EVENT_HIT, EVENT_JUMP, EVENT_KNIFE_WHOOSH, EVENT_NET_THROW, EVENT_STAGE, EVENT_STUMBLE, EVENT_WISHBONE, STATUS_CAUGHT } from './world.js';
 import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
 import { createRenderer, SCREEN_CAUGHT, SCREEN_ESCAPED, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 import { createSfx } from './sfx.js';
+import { createParticles } from './particles.js';
 
 const MAX_FRAME = 0.25;
+let ambientClock = 0;
 
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
@@ -21,6 +23,8 @@ const status = document.getElementById('status');
 const world = createWorld(createRandom(seed), seed);
 const renderer = createRenderer(canvas);
 const sfx = createSfx();
+const particles = createParticles(createRandom((seed ^ 0x5bf03635) >>> 0));
+renderer.setParticles(particles);
 
 function readBest() {
   try {
@@ -104,11 +108,16 @@ function runGame() {
   }
 
   function handleStepEvents(events) {
-    if (events & EVENT_JUMP) sfx.jump();
-    if (events & EVENT_DOUBLE_FLAP) sfx.doubleFlap();
-    if (events & EVENT_CORN) sfx.pickup();
-    if (events & EVENT_FEATHER) sfx.feather();
-    if (events & EVENT_WISHBONE) sfx.wishbone();
+    const player = world.state.player;
+    const px = player.x + player.width / 2;
+    const py = player.y + player.height / 2;
+    const inKitchen = world.state.stageIndex >= 2;
+    if (events & EVENT_JUMP) { particles.emit('feather', px, player.y + player.height); sfx.jump(); }
+    if (events & EVENT_DOUBLE_FLAP) { particles.emit('feather', px, py); sfx.doubleFlap(); }
+    if (events & EVENT_CORN) { particles.emit('spark', px, py); sfx.pickup(); }
+    if (events & EVENT_FEATHER) particles.emit('spark', px, py);
+    if (events & EVENT_WISHBONE) { particles.emit('spark', px, py); sfx.wishbone(); }
+    if (events & EVENT_HIT) particles.emit('feather', px, py);
     if (events & EVENT_EXTRA_LIFE) {
       sfx.feather();
       announce(`Extra life! ${world.state.lives} lives.`);
@@ -139,6 +148,15 @@ function runGame() {
   function step() {
     const events = world.step({ axis: input.axis(), jump: input.jumpPressed(), duck: input.duckHeld() });
     handleStepEvents(events);
+    // Ambient particles: drifting leaves on the farm stages, kitchen dust in the kitchen.
+    ambientClock += STEP;
+    if (ambientClock >= 0.38) {
+      ambientClock = 0;
+      const view = world.state;
+      const spawnX = view.player.x + 620;
+      particles.emit(view.stageIndex >= 2 ? 'dust' : 'leaf', spawnX, view.stageIndex >= 2 ? FIELD.groundY - 30 - (view.stageIndex % 3) * 60 : FIELD.groundY - 8);
+    }
+    particles.step(STEP);
   }
 
   function frame(now) {
